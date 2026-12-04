@@ -39,14 +39,14 @@ func TestScalarPrecisionAndMetadata(t *testing.T) {
 	p.Attributes().PutBool("old", true)
 	p.Attributes().PutEmptyBytes("empty")
 	p.Exemplars().AppendEmpty().SetIntValue(math.MaxInt64)
-	rules, err := compileRules([]map[string]any{
+	rules, err := compileProgram([]map[string]any{
 		{"source_labels": []string{"old"}, "target_label": "__tmp_capture"},
 		{"source_labels": []string{"__tmp_capture"}, "target_label": "new"},
 		{"action": "labeldrop", "regex": "old"},
 		{"source_labels": []string{"__name__"}, "target_label": "__name__", "regex": "source_metric_bytes", "replacement": "renamed"},
 	})
 	require.NoError(t, err)
-	out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{}, drops)
 	require.Equal(t, "resource-schema", out.ResourceMetrics().At(0).SchemaUrl())
@@ -85,9 +85,9 @@ func TestIncompleteHistogramAndAbsentSum(t *testing.T) {
 		{"source_metric_.*", dropCounts{ruleDrop: 1}, 0},
 	} {
 		t.Run(tc.pattern, func(t *testing.T) {
-			rules, err := compileRules([]map[string]any{{"source_labels": []string{"__name__"}, "regex": tc.pattern, "action": "drop"}})
+			rules, err := compileProgram([]map[string]any{{"source_labels": []string{"__name__"}, "regex": tc.pattern, "action": "drop"}})
 			require.NoError(t, err)
-			out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+			out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 			require.NoError(t, err)
 			require.Equal(t, tc.drops, drops)
 			require.Equal(t, tc.want, out.DataPointCount())
@@ -109,12 +109,12 @@ func TestBucketlessHistogram(t *testing.T) {
 
 	// Match the projected implicit bucket while preserving the same edit on
 	// the sum and count constituents, which have no le label.
-	rules, err := compileRules([]map[string]any{
+	rules, err := compileProgram([]map[string]any{
 		{"source_labels": []string{"le"}, "regex": "(?:\\+Inf)?", "target_label": "cluster", "replacement": "dev"},
 	})
 	require.NoError(t, err)
 
-	out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{}, drops)
 	require.Equal(t, 1, out.DataPointCount())
@@ -131,7 +131,7 @@ func TestBucketlessHistogram(t *testing.T) {
 	require.Zero(t, p.Attributes().Len())
 
 	p.ExplicitBounds().Append(1)
-	out, drops, err = relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err = relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{invalidInput: 1}, drops)
 	require.Zero(t, out.DataPointCount())
@@ -148,9 +148,9 @@ func TestLabelRemovalCannotMergeIndependentStreams(t *testing.T) {
 		pt.Attributes().PutStr("stream", item.label)
 		pt.SetTimestamp(pcommon.Timestamp(item.ts))
 	}
-	rules, err := compileRules([]map[string]any{{"action": "labeldrop", "regex": "stream"}})
+	rules, err := compileProgram([]map[string]any{{"action": "labeldrop", "regex": "stream"}})
 	require.NoError(t, err)
-	out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Zero(t, out.DataPointCount())
 	require.Equal(t, dropCounts{identityCollision: 3}, drops)
@@ -184,20 +184,20 @@ func TestUnsupportedMetrics(t *testing.T) {
 	require.Equal(t, dropCounts{}, drops)
 	require.Equal(t, input, out)
 
-	nonmatching, err := compileRules([]map[string]any{
+	nonmatching, err := compileProgram([]map[string]any{
 		{"source_labels": []string{"__name__"}, "regex": "absent", "action": "drop"},
 	})
 	require.NoError(t, err)
-	out, drops, err = relabelMetrics(t.Context(), input, nonmatching, false)
+	out, drops, err = relabelMetrics(t.Context(), input, newOTTLEvaluation(nonmatching), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{}, drops)
 	require.Equal(t, input, out)
 
-	rename, err := compileRules([]map[string]any{
+	rename, err := compileProgram([]map[string]any{
 		{"source_labels": []string{"__name__"}, "regex": "gauge", "target_label": "__name__", "replacement": "renamed"},
 	})
 	require.NoError(t, err)
-	out, drops, err = relabelMetrics(t.Context(), input, rename, false)
+	out, drops, err = relabelMetrics(t.Context(), input, newOTTLEvaluation(rename), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{}, drops)
 	want := pmetric.NewMetrics()
@@ -211,7 +211,7 @@ func TestUnsupportedMetrics(t *testing.T) {
 	require.Equal(t, wantWire, outWire)
 	require.Equal(t, "gauge", m.Name())
 
-	out, drops, err = relabelMetrics(t.Context(), input, rename, true)
+	out, drops, err = relabelMetrics(t.Context(), input, newOTTLEvaluation(rename), true)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{unsupportedType: 2, unsupportedTemporality: 2}, drops)
 	require.Equal(t, 1, out.DataPointCount())
@@ -225,12 +225,12 @@ func TestRenameCannotDisplaceUnsupportedMetric(t *testing.T) {
 	untouched := input.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().AppendEmpty()
 	untouched.SetName("occupied")
 	untouched.SetEmptyExponentialHistogram().DataPoints().AppendEmpty().SetCount(7)
-	rules, err := compileRules([]map[string]any{
+	rules, err := compileProgram([]map[string]any{
 		{"source_labels": []string{"__name__"}, "regex": "source", "target_label": "__name__", "replacement": "occupied"},
 	})
 	require.NoError(t, err)
 
-	out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{identityCollision: 1}, drops)
 	got := out.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
@@ -246,17 +246,17 @@ func TestUpdateEscapedAttribute(t *testing.T) {
 			p := m.SetEmptyGauge().DataPoints().AppendEmpty()
 			p.SetIntValue(1)
 			p.Attributes().PutStr("zone.id", original)
-			rules, err := compileRules([]map[string]any{{"target_label": "zone_id", "replacement": "west"}})
+			rules, err := compileProgram([]map[string]any{{"target_label": "zone_id", "replacement": "west"}})
 			require.NoError(t, err)
 
-			out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+			out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 			require.NoError(t, err)
 			require.Equal(t, dropCounts{}, drops)
 			got := out.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0)
 			require.Equal(t, map[string]any{"zone.id": "west"}, got.Attributes().AsRaw())
 			require.Equal(t, map[string]any{"zone.id": original}, p.Attributes().AsRaw())
 
-			repeated, drops, err := relabelMetrics(t.Context(), out, rules, false)
+			repeated, drops, err := relabelMetrics(t.Context(), out, newOTTLEvaluation(rules), false)
 			require.NoError(t, err)
 			require.Equal(t, dropCounts{}, drops)
 			require.Equal(t, out, repeated)
@@ -267,10 +267,10 @@ func TestUpdateEscapedAttribute(t *testing.T) {
 func TestRejectUnprojectableAttribute(t *testing.T) {
 	input, m := testMetric()
 	m.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(1)
-	rules, err := compileRules([]map[string]any{{"target_label": "_", "replacement": "value"}})
+	rules, err := compileProgram([]map[string]any{{"target_label": "_", "replacement": "value"}})
 	require.NoError(t, err)
 
-	out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{invalidOutput: 1}, drops)
 	require.Zero(t, out.DataPointCount())
@@ -292,10 +292,10 @@ func TestSchemaURLsDoNotDistinguishStreams(t *testing.T) {
 		p.SetTimestamp(1)
 		p.Attributes().PutStr("zone", version)
 	}
-	rules, err := compileRules([]map[string]any{{"regex": "zone", "action": "labeldrop"}})
+	rules, err := compileProgram([]map[string]any{{"regex": "zone", "action": "labeldrop"}})
 	require.NoError(t, err)
 
-	out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{identityCollision: 2}, drops)
 	require.Zero(t, out.DataPointCount())
@@ -316,10 +316,10 @@ func TestMetricDescriptionsAndMetadataDoNotDistinguishStreams(t *testing.T) {
 		pt.SetTimestamp(1)
 		pt.Attributes().PutStr("zone", description)
 	}
-	rules, err := compileRules([]map[string]any{{"target_label": "label", "replacement": "added"}})
+	rules, err := compileProgram([]map[string]any{{"target_label": "label", "replacement": "added"}})
 	require.NoError(t, err)
 
-	out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{}, drops)
 	got := out.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
@@ -340,10 +340,10 @@ func TestRenameRejectsIncompatibleMetricDescriptors(t *testing.T) {
 		pt.SetIntValue(1)
 		pt.Attributes().PutStr("source_unit", unit)
 	}
-	rules, err := compileRules([]map[string]any{{"target_label": "__name__", "replacement": "merged"}})
+	rules, err := compileProgram([]map[string]any{{"target_label": "__name__", "replacement": "merged"}})
 	require.NoError(t, err)
 
-	out, drops, err := relabelMetrics(t.Context(), input, rules, false)
+	out, drops, err := relabelMetrics(t.Context(), input, newOTTLEvaluation(rules), false)
 	require.NoError(t, err)
 	require.Equal(t, dropCounts{identityCollision: 2}, drops)
 	require.Zero(t, out.DataPointCount())

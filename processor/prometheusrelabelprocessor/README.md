@@ -67,3 +67,44 @@ collides with their name. When compatible metric containers merge, it keeps
 the longest description and omits metadata keys whose values conflict. The
 `otelcol_processor_prometheus_relabel_dropped_data_points` counter uses a
 `reason` attribute to distinguish configured drops from rejected points.
+
+## OTTL prototype
+
+The processor compiles `metric_relabel_configs` to OTTL statements at startup.
+The [`ottlrelabel`](ottlrelabel) package registers functions for Prometheus
+matching and edits. It reads original `pcommon` values, converts a value to a
+Prometheus string when a rule needs it, and records only the changed attributes.
+The processor still owns metric grouping, collision checks, and output assembly.
+
+The prototype supports `replace`, `keep`, `drop`, `keepequal`, `dropequal`,
+`hashmod`, `lowercase`, `uppercase`, `labeldrop`, and `labelkeep`. A `labelmap`
+rule is rejected at startup with its rule index. The generated statements use
+the package's custom OTTL functions and are portable with that package. A stock
+transform processor does not register those functions.
+
+Rules that can inspect or modify `__name__`, `le`, or `quantile` are evaluated
+per histogram or summary series. Other rules can run once on the OTLP datapoint
+after the processor validates its bucket or quantile layout. The existing
+supported metric types and the point-attribute rule surface apply to both paths.
+
+### Benchmark
+
+Run from this component directory:
+
+```sh
+go test ./...
+go test -cpu 2 -run '^$' -bench '^BenchmarkRelabel$' -benchmem -benchtime=200ms -count=5
+```
+
+The benchmark uses the [exporter experiment's synthetic batches](https://github.com/michael-burt/opentelemetry-collector-contrib/commit/9733665ea6703bba59a029f5c46c12f501c3c7b5),
+with 256 gauges in the scalar workload and 768 points in the mixed workload
+(gauges, eight-bound histograms, and three-quantile summaries). It compares the
+PR's Prometheus label projection with OTTL for the same empty, no-match, 50%
+drop, and attribute rename rules. A metric rename exercises `__name__` as well.
+It verifies matching OTLP output and drop counts before timing each pair.
+
+Measurements cover a full processor call, including per-batch setup, collision
+checks, and output assembly. The rules and fixtures are compiled or built before
+timing. This scope excludes the network and Remote Write conversion, so compare
+the two engines within the same benchmark run. The original exporter experiment
+measured additional stages in its local and Kubernetes benchmarks.

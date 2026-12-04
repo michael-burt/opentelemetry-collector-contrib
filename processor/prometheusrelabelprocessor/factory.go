@@ -27,7 +27,7 @@ func NewFactory() processor.Factory {
 
 func createMetrics(ctx context.Context, set processor.Settings, cfg component.Config, next consumer.Metrics) (processor.Metrics, error) {
 	config := cfg.(*Config)
-	rules, err := compileRules(config.MetricRelabelConfigs)
+	program, err := compileProgram(config.MetricRelabelConfigs)
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +39,7 @@ func createMetrics(ctx context.Context, set processor.Settings, cfg component.Co
 	if err != nil {
 		return nil, err
 	}
-	p := &metricsProcessor{rules: rules, dropUnsupportedMetrics: config.DropUnsupportedMetrics, dropped: counter}
+	p := &metricsProcessor{program: program, dropUnsupportedMetrics: config.DropUnsupportedMetrics, dropped: counter}
 	for reason := ruleDrop; reason < reasonLimit; reason++ {
 		p.attributes[reason] = metric.WithAttributeSet(attribute.NewSet(attribute.String("reason", reasonNames[reason])))
 	}

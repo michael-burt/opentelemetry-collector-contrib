@@ -1,11 +1,10 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package prometheusrelabelprocessor // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/prometheusrelabelprocessor"
+package prometheusrelabelprocessor
 
 import (
-	"math"
-	"strconv"
+	"context"
 	"strings"
 
 	"github.com/prometheus/common/model"
@@ -148,12 +147,6 @@ func (p *projection) validateLabels() bool {
 	return valid
 }
 
-type attributeEdit struct {
-	key    string
-	value  string
-	remove bool
-}
-
 func (p *projection) edits(result projected) ([]attributeEdit, bool) {
 	if !result.changed {
 		return nil, true
@@ -163,7 +156,7 @@ func (p *projection) edits(result projected) ([]attributeEdit, bool) {
 		if l.Name == model.MetricNameLabel || result.final.Has(l.Name) {
 			return
 		}
-		edits = append(edits, attributeEdit{key: p.keys[l.Name], remove: true})
+		edits = append(edits, attributeEdit{Key: p.keys[l.Name], Remove: true})
 	})
 	valid := true
 	result.final.Range(func(l labels.Label) {
@@ -180,50 +173,30 @@ func (p *projection) edits(result projected) ([]attributeEdit, bool) {
 			}
 			key = l.Name
 		}
-		edits = append(edits, attributeEdit{key: key, value: l.Value})
+		edits = append(edits, attributeEdit{Key: key, Value: l.Value})
 	})
 	return edits, valid
 }
 
-func (pt point) constituents(visit func(suffix, structural, value string)) bool {
-	switch pt.kind {
-	case pmetric.MetricTypeHistogram:
-		bounds := pt.histogram.ExplicitBounds()
-		counts := pt.histogram.BucketCounts()
-		// OTLP permits histograms that report count and sum without buckets.
-		// Like the classic Remote Write translator, project their count as the +Inf bucket.
-		if (bounds.Len() != 0 || counts.Len() != 0) && counts.Len() != bounds.Len()+1 {
-			return false
-		}
-		prev := math.Inf(-1)
-		for i := range bounds.Len() {
-			bound := bounds.At(i)
-			if math.IsNaN(bound) || math.IsInf(bound, 0) || bound <= prev {
-				return false
-			}
-			prev = bound
-			visit("_bucket", "le", strconv.FormatFloat(bound, 'f', -1, 64))
-		}
-		visit("_bucket", "le", "+Inf")
-		visit("_count", "", "")
-		if pt.histogram.HasSum() {
-			visit("_sum", "", "")
-		}
-	case pmetric.MetricTypeSummary:
-		quantiles := pt.summary.QuantileValues()
-		prev := -1.0
-		for i := range quantiles.Len() {
-			q := quantiles.At(i).Quantile()
-			if math.IsNaN(q) || q < 0 || q > 1 || q <= prev {
-				return false
-			}
-			prev = q
-			visit("", "quantile", strconv.FormatFloat(q, 'f', -1, 64))
-		}
-		visit("_count", "", "")
-		visit("_sum", "", "")
-	default:
-		visit("", "", "")
+
+func newLegacyEvaluation(rules []*relabel.Config) pointEvaluator {
+	if len(rules) == 0 {
+		return nil
 	}
-	return true
+	p := newProjection(rules)
+	return func(_ context.Context, attrs pcommon.Map, pt point, family string) (pointResult, dropReason, error) {
+		base, status := p.base(attrs, pt.kind, family)
+		if status != accepted {
+			return pointResult{}, status, nil
+		}
+		result, status := p.run(base, family, pt)
+		if status != accepted {
+			return pointResult{}, status, nil
+		}
+		edits, valid := p.edits(result)
+		if !valid {
+			return pointResult{}, invalidOutput, nil
+		}
+		return pointResult{name: result.name, edits: edits}, accepted, nil
+	}
 }

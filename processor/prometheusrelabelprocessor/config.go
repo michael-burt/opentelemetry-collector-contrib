@@ -9,6 +9,8 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/relabel"
 	"go.yaml.in/yaml/v2"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/prometheusrelabelprocessor/ottlrelabel"
 )
 
 // Config defines the relabeling rules and the handling of unsupported metrics.
@@ -18,8 +20,20 @@ type Config struct {
 }
 
 func (cfg *Config) Validate() error {
-	_, err := compileRules(cfg.MetricRelabelConfigs)
+	_, err := compileProgram(cfg.MetricRelabelConfigs)
 	return err
+}
+
+func compileProgram(config []map[string]any) (*ottlrelabel.Program, error) {
+	rules, err := compileRules(config)
+	if err != nil {
+		return nil, err
+	}
+	program, err := ottlrelabel.Compile(rules)
+	if err != nil {
+		return nil, fmt.Errorf("metric_relabel_configs: %w", err)
+	}
+	return program, nil
 }
 
 func compileRules(config []map[string]any) ([]*relabel.Config, error) {

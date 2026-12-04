@@ -9,10 +9,11 @@ import (
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
-	"github.com/prometheus/prometheus/model/relabel"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/otel/metric"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/prometheusrelabelprocessor/ottlrelabel"
 )
 
 type dropReason uint8
@@ -38,14 +39,14 @@ var reasonNames = [...]string{
 }
 
 type metricsProcessor struct {
-	rules                  []*relabel.Config
+	program                *ottlrelabel.Program
 	dropUnsupportedMetrics bool
 	dropped                metric.Int64Counter
 	attributes             [reasonLimit]metric.AddOption
 }
 
 func (p *metricsProcessor) process(ctx context.Context, md pmetric.Metrics) (pmetric.Metrics, error) {
-	out, drops, err := relabelMetrics(ctx, md, p.rules, p.dropUnsupportedMetrics)
+	out, drops, err := relabelMetrics(ctx, md, newOTTLEvaluation(p.program), p.dropUnsupportedMetrics)
 	if err == nil {
 		for reason := ruleDrop; reason < reasonLimit; reason++ {
 			if drops[reason] != 0 {
@@ -142,15 +143,14 @@ type candidate struct {
 
 type dropCounts [reasonLimit]int64
 
-func relabelMetrics(ctx context.Context, md pmetric.Metrics, rules []*relabel.Config, dropUnsupportedMetrics bool) (pmetric.Metrics, dropCounts, error) {
+func relabelMetrics(ctx context.Context, md pmetric.Metrics, evaluate pointEvaluator, dropUnsupportedMetrics bool) (pmetric.Metrics, dropCounts, error) {
 	var drops dropCounts
-	if len(rules) == 0 {
+	if evaluate == nil {
 		return md, drops, nil
 	}
 
 	// Stage edits for the whole batch so a later point can invalidate an
 	// earlier point with the same output identity.
-	projector := newProjection(rules)
 	namer := otlptranslator.MetricNamer{WithMetricSuffixes: true}
 	descriptors := make(map[metricKey]metricDescriptor)
 	conflicts := make(map[metricKey]bool)
@@ -176,8 +176,9 @@ func relabelMetrics(ctx context.Context, md pmetric.Metrics, rules []*relabel.Co
 				family, nameErr := metricName(m, namer)
 				descriptor := describeMetric(m)
 				sourceMetric := metricKey{scope: scopeKey, name: m.Name()}
+				var evalErr error
 				count, reason := visitPoints(m, func(pt point) {
-					if ctx.Err() != nil {
+					if evalErr != nil || ctx.Err() != nil {
 						return
 					}
 					if nameErr != nil || !model.LegacyValidation.IsValidMetricName(family) {
@@ -185,26 +186,21 @@ func relabelMetrics(ctx context.Context, md pmetric.Metrics, rules []*relabel.Co
 						return
 					}
 					attrs, ts := pt.attributes()
-					base, rejected := projector.base(attrs, pt.kind, family)
+					result, rejected, err := evaluate(ctx, attrs, pt, family)
+					if err != nil {
+						evalErr = err
+						return
+					}
 					if rejected != accepted {
 						drops[rejected]++
 						return
 					}
-					result, rejected := projector.run(base, family, pt)
-					if rejected != accepted {
-						drops[rejected]++
-						return
-					}
-					edits, valid := projector.edits(result)
-					if !valid {
-						drops[invalidOutput]++
-						return
-					}
+					edits := result.edits
 					name := m.Name()
 					if result.name != family {
 						name = result.name
 					}
-					changed = changed || result.changed
+					changed = changed || name != m.Name() || len(edits) != 0
 					destination := metricKey{scope: scopeKey, name: name}
 					if existing, ok := descriptors[destination]; !ok {
 						descriptors[destination] = descriptor
@@ -237,6 +233,9 @@ func relabelMetrics(ctx context.Context, md pmetric.Metrics, rules []*relabel.Co
 						st.add(candidates, index, original, ts)
 					}
 				})
+				if evalErr != nil {
+					return pmetric.Metrics{}, drops, evalErr
+				}
 				if reason == accepted {
 					continue
 				}
@@ -280,10 +279,10 @@ func relabelMetrics(ctx context.Context, md pmetric.Metrics, rules []*relabel.Co
 
 func applyEdits(attrs pcommon.Map, edits []attributeEdit) {
 	for _, edit := range edits {
-		if edit.remove {
-			attrs.Remove(edit.key)
+		if edit.Remove {
+			attrs.Remove(edit.Key)
 		} else {
-			attrs.PutStr(edit.key, edit.value)
+			attrs.PutStr(edit.Key, edit.Value)
 		}
 	}
 }
