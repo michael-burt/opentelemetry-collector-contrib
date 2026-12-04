@@ -46,15 +46,15 @@ type attribute struct {
 // Batch owns scratch state for one batch. It reads native pdata values through
 // an index of keys and stores only the writes made by the OTTL statements.
 type Batch struct {
-	program        *Program
-	namer          otlptranslator.LabelNamer
-	names          map[string]string
-	attributes     map[string]attribute
-	writes         map[string]string
-	reserved       string
-	name           string
-	structural     string
-	rejected       bool
+	program    *Program
+	namer      otlptranslator.LabelNamer
+	names      map[string]string
+	attributes map[string]attribute
+	writes     map[string]string
+	reserved   string
+	name       string
+	structural string
+	rejected   bool
 }
 
 // NewBatch makes an evaluator for a single caller. Batches are not concurrent.

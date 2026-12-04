@@ -9,6 +9,7 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,7 +23,7 @@ import (
 
 // Program is an immutable list of compiled rules. Use a separate Batch per caller.
 type Program struct {
-	statements []*ottl.Statement[*Batch]
+	statements      []*ottl.Statement[*Batch]
 	familyInvariant bool
 }
 
@@ -41,7 +42,7 @@ func Compile(rules []*relabel.Config) (*Program, error) {
 		}
 		compiled[i] = *rule
 		cfg := &compiled[i]
-		cfg.SourceLabels = append(model.LabelNames(nil), cfg.SourceLabels...)
+		cfg.SourceLabels = slices.Clone(cfg.SourceLabels)
 		if err := cfg.Validate(model.LegacyValidation); err != nil {
 			return nil, fmt.Errorf("rule %d: %w", i+1, err)
 		}

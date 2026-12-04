@@ -12,7 +12,7 @@ import (
 
 func BenchmarkRelabel(b *testing.B) {
 	for _, workload := range []struct {
-		name string
+		name  string
 		mixed bool
 	}{{"scalar", false}, {"mixed", true}} {
 		input := benchmarkMetrics(256, workload.mixed)
@@ -24,7 +24,7 @@ func BenchmarkRelabel(b *testing.B) {
 			require.NoError(b, err)
 			assertSameRelabeling(b, input, newLegacyEvaluation(rules), newOTTLEvaluation(program))
 			for _, engine := range []struct {
-				name string
+				name         string
 			newEvaluator func() pointEvaluator
 			}{
 				{"prometheus", func() pointEvaluator { return newLegacyEvaluation(rules) }},

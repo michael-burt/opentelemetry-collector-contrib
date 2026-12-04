@@ -200,7 +200,7 @@ func relabelMetrics(ctx context.Context, md pmetric.Metrics, evaluate pointEvalu
 					if result.name != family {
 						name = result.name
 					}
-					changed = changed || name != m.Name() || len(edits) != 0
+					changed = changed || result.name != family || len(edits) != 0
 					destination := metricKey{scope: scopeKey, name: name}
 					if existing, ok := descriptors[destination]; !ok {
 						descriptors[destination] = descriptor
