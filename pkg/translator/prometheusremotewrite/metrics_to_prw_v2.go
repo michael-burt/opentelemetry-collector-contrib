@@ -21,7 +21,7 @@ import (
 // FromMetricsV2 converts pmetric.Metrics to Prometheus remote write format 2.0.
 func FromMetricsV2(md pmetric.Metrics, settings Settings) (map[string]*writev2.TimeSeries, writev2.SymbolsTable, error) {
 	c := newPrometheusConverterV2(settings)
-	errs := c.fromMetrics(md, settings)
+	errs := multierr.Append(c.fromMetrics(md, settings), c.relabeler.err())
 	tss := c.timeSeries()
 	out := make(map[string]*writev2.TimeSeries, len(tss))
 	for i := range tss {
@@ -33,9 +33,11 @@ func FromMetricsV2(md pmetric.Metrics, settings Settings) (map[string]*writev2.T
 
 // prometheusConverterV2 converts from OTLP to Prometheus write 2.0 format.
 type prometheusConverterV2 struct {
-	unique map[uint64]*writev2.TimeSeries
-	// conflicts is a map of time series signatures(an unique identifier for TS labels) to a list of TSs with the same signature.
-	// this is used to handle conflicts that occur when multiple TSs have the same labels or when different labels generate the same signature.
+	relabeler *seriesRelabeler
+	relabeled map[*writev2.TimeSeries]*relabeledSeries
+	unique    map[uint64]*writev2.TimeSeries
+	// A signature can have multiple series due to a hash collision or a
+	// label set appearing with both float and histogram samples.
 	conflicts map[uint64][]*writev2.TimeSeries
 	// conflictCount is used to track the number of conflicts that were encountered.
 	conflictCount int
@@ -56,6 +58,7 @@ func newPrometheusConverterV2(settings Settings) *prometheusConverterV2 {
 	withSuffixes, utf8Allowed := getTranslationConfiguration(settings)
 
 	return &prometheusConverterV2{
+		relabeler:   newSeriesRelabeler(settings),
 		unique:      map[uint64]*writev2.TimeSeries{},
 		conflicts:   map[uint64][]*writev2.TimeSeries{},
 		symbolTable: writev2.NewSymbolTable(),
@@ -173,12 +176,17 @@ func (c *prometheusConverterV2) fromMetrics(md pmetric.Metrics, settings Setting
 // timeSeries returns a slice of the writev2.TimeSeries that were converted from OTel format.
 func (c *prometheusConverterV2) timeSeries() []writev2.TimeSeries {
 	allTS := make([]writev2.TimeSeries, 0, len(c.unique)+c.conflictCount)
+	add := func(ts *writev2.TimeSeries) {
+		if series := c.relabeled[ts]; series == nil || !series.collided {
+			allTS = append(allTS, *ts)
+		}
+	}
 	for _, ts := range c.unique {
-		allTS = append(allTS, *ts)
+		add(ts)
 	}
 	for _, cTS := range c.conflicts {
 		for _, ts := range cTS {
-			allTS = append(allTS, *ts)
+			add(ts)
 		}
 	}
 	return allTS
@@ -200,8 +208,10 @@ func (c *prometheusConverterV2) addExemplars(dataPoint pmetric.HistogramDataPoin
 	sort.Sort(byBucketBoundsDataV2(bucketBounds))
 	for _, exemplar := range exemplars {
 		for _, bound := range bucketBounds {
-			if len(bound.ts.Samples) > 0 && exemplar.Value <= bound.bound {
-				bound.ts.Exemplars = append(bound.ts.Exemplars, exemplar)
+			if exemplar.Value <= bound.bound {
+				if bound.ts != nil && len(bound.ts.Samples) > 0 {
+					bound.ts.Exemplars = append(bound.ts.Exemplars, exemplar)
+				}
 				break
 			}
 		}
@@ -209,8 +219,10 @@ func (c *prometheusConverterV2) addExemplars(dataPoint pmetric.HistogramDataPoin
 }
 
 func (c *prometheusConverterV2) addSample(sample *writev2.Sample, lbls []prompb.Label, metadata metadata) *writev2.TimeSeries {
-	ts := c.getOrCreateTimeSeries(lbls, metadata)
-	ts.Samples = append(ts.Samples, *sample)
+	ts := c.getOrCreateTimeSeries(lbls, metadata, false)
+	if ts != nil {
+		ts.Samples = append(ts.Samples, *sample)
+	}
 	return ts
 }
 
@@ -227,8 +239,16 @@ func isSameMetricV2(ts1, ts2 *writev2.TimeSeries) bool {
 	return true
 }
 
-// getOrCreateTimeSeries returns the time series corresponding to the label set
-func (c *prometheusConverterV2) getOrCreateTimeSeries(lbls []prompb.Label, metadata metadata) *writev2.TimeSeries {
+// getOrCreateTimeSeries groups by label set and sample kind. Remote Write v2
+// requires separate messages for float samples and native histograms.
+func (c *prometheusConverterV2) getOrCreateTimeSeries(lbls []prompb.Label, metadata metadata, histogram bool) *writev2.TimeSeries {
+	var series *relabeledSeries
+	if c.relabeler != nil {
+		lbls, series = c.relabeler.apply(lbls)
+		if len(lbls) == 0 {
+			return nil
+		}
+	}
 	signature := timeSeriesSignature(lbls)
 	ts := c.unique[signature]
 	buf := make([]uint32, 0, len(lbls)*2)
@@ -250,26 +270,30 @@ func (c *prometheusConverterV2) getOrCreateTimeSeries(lbls []prompb.Label, metad
 	}
 
 	if ts != nil {
-		if isSameMetricV2(ts, ts2) {
+		if (len(ts.Histograms) != 0) == histogram && isSameMetricV2(ts, ts2) {
 			// We already have this metric
 			return ts
 		}
 
 		// Look for a matching conflict
 		for _, cTS := range c.conflicts[signature] {
-			if isSameMetricV2(cTS, ts2) {
+			if (len(cTS.Histograms) != 0) == histogram && isSameMetricV2(cTS, ts2) {
 				// We already have this metric
 				return cTS
 			}
 		}
 
-		// New conflict
 		c.conflicts[signature] = append(c.conflicts[signature], ts2)
 		c.conflictCount++
-		return ts2
+	} else {
+		c.unique[signature] = ts2
+	}
+	if series != nil {
+		if c.relabeled == nil {
+			c.relabeled = make(map[*writev2.TimeSeries]*relabeledSeries)
+		}
+		c.relabeled[ts2] = series
 	}
 
-	// This metric is new
-	c.unique[signature] = ts2
 	return ts2
 }

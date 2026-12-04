@@ -1,0 +1,4 @@
+change_type: enhancement
+component: exporter/prometheus_remote_write
+note: Add write_relabel_configs for filtering and rewriting outgoing series in Remote Write v1 and v2.
+issues: [52988]

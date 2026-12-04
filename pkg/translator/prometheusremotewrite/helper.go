@@ -300,8 +300,10 @@ func (c *prometheusConverter) addHistogramDataPoints(dataPoints pmetric.Histogra
 				errs = multierr.Append(errs, convErr)
 			} else {
 				nativeTS, _ := c.getOrCreateTimeSeries(createLabels(baseName, baseLabels))
-				nativeTS.Histograms = append(nativeTS.Histograms, h)
-				nativeTS.Exemplars = append(nativeTS.Exemplars, getPromExemplars[pmetric.HistogramDataPoint](pt)...)
+				if nativeTS != nil {
+					nativeTS.Histograms = append(nativeTS.Histograms, h)
+					nativeTS.Exemplars = append(nativeTS.Exemplars, getPromExemplars[pmetric.HistogramDataPoint](pt)...)
+				}
 			}
 			if !settings.KeepClassicHistograms {
 				continue
@@ -557,6 +559,27 @@ func createLabels(name string, baseLabels []prompb.Label, extras ...string) []pr
 // getOrCreateTimeSeries returns the time series corresponding to the label set if existent, and false.
 // Otherwise it creates a new one and returns that, and true.
 func (c *prometheusConverter) getOrCreateTimeSeries(lbls []prompb.Label) (*prompb.TimeSeries, bool) {
+	var series *relabeledSeries
+	if c.relabeler != nil {
+		var before string
+		if c.family != "" {
+			before = seriesName(lbls)
+		}
+		lbls, series = c.relabeler.apply(lbls)
+		if len(lbls) == 0 {
+			return nil, false
+		}
+		if before != "" {
+			if family := relabeledFamily(c.family, before, seriesName(lbls)); family != "" {
+				members := c.familySeries[family]
+				if members == nil {
+					members = make(map[*relabeledSeries]struct{})
+					c.familySeries[family] = members
+				}
+				members[series] = struct{}{}
+			}
+		}
+	}
 	h := timeSeriesSignature(lbls)
 	ts := c.unique[h]
 	if ts != nil {
@@ -572,20 +595,24 @@ func (c *prometheusConverter) getOrCreateTimeSeries(lbls []prompb.Label) (*promp
 				return cTS, false
 			}
 		}
-
-		// New conflict
-		ts = &prompb.TimeSeries{
-			Labels: lbls,
-		}
-		c.conflicts[h] = append(c.conflicts[h], ts)
-		return ts, true
 	}
 
-	// This metric is new
+	// This metric is new, possibly with the same hash as another series.
+	hasHashCollision := ts != nil
 	ts = &prompb.TimeSeries{
 		Labels: lbls,
 	}
-	c.unique[h] = ts
+	if hasHashCollision {
+		c.conflicts[h] = append(c.conflicts[h], ts)
+	} else {
+		c.unique[h] = ts
+	}
+	if series != nil {
+		if c.relabeled == nil {
+			c.relabeled = make(map[*prompb.TimeSeries]*relabeledSeries)
+		}
+		c.relabeled[ts] = series
+	}
 	return ts, true
 }
 

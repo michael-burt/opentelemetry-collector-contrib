@@ -162,10 +162,12 @@ func (c *prometheusConverterV2) addHistogramDataPoints(dataPoints pmetric.Histog
 			if h, convErr := explicitToNHCBHistogramV2(pt); convErr != nil {
 				errs = multierr.Append(errs, convErr)
 			} else {
-				ts := c.getOrCreateTimeSeries(createLabels(baseName, baseLabels), metadata)
-				ts.Histograms = append(ts.Histograms, h)
-				symbolize := func(s string) uint32 { return c.symbolTable.Symbolize(s) }
-				ts.Exemplars = append(ts.Exemplars, getPromExemplarsV2[pmetric.HistogramDataPoint](pt, symbolize)...)
+				ts := c.getOrCreateTimeSeries(createLabels(baseName, baseLabels), metadata, true)
+				if ts != nil {
+					ts.Histograms = append(ts.Histograms, h)
+					symbolize := func(s string) uint32 { return c.symbolTable.Symbolize(s) }
+					ts.Exemplars = append(ts.Exemplars, getPromExemplarsV2[pmetric.HistogramDataPoint](pt, symbolize)...)
+				}
 			}
 			if !settings.KeepClassicHistograms {
 				continue

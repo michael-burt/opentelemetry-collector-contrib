@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/prometheus/otlptranslator"
+	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/prompb"
 	prom "github.com/prometheus/prometheus/storage/remote/otlptranslator/prometheusremotewrite"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -18,6 +19,7 @@ import (
 )
 
 type Settings struct {
+	WriteRelabelConfigs []*relabel.Config
 	Namespace           string
 	ExternalLabels      map[string]string
 	DisableTargetInfo   bool
@@ -33,19 +35,74 @@ type Settings struct {
 
 // FromMetrics converts pmetric.Metrics to Prometheus remote write format.
 func FromMetrics(md pmetric.Metrics, settings Settings) (map[string]*prompb.TimeSeries, error) {
+	series, _, err := fromMetrics(md, settings, false)
+	return series, err
+}
+
+// FromMetricsWithMetadata translates v1 series together with metadata for the
+// families that survive write relabeling.
+func FromMetricsWithMetadata(md pmetric.Metrics, settings Settings) (map[string]*prompb.TimeSeries, []*prompb.MetricMetadata, error) {
+	return fromMetrics(md, settings, true)
+}
+
+func fromMetrics(md pmetric.Metrics, settings Settings, wantMetadata bool) (map[string]*prompb.TimeSeries, []*prompb.MetricMetadata, error) {
 	c := newPrometheusConverter(settings)
-	errs := c.fromMetrics(md, settings)
+	if wantMetadata && c.relabeler != nil {
+		c.familySeries = make(map[string]map[*relabeledSeries]struct{})
+	}
+	err := multierr.Append(c.fromMetrics(md, settings), c.relabeler.err())
 	tss := c.timeSeries()
 	out := make(map[string]*prompb.TimeSeries, len(tss))
 	for i := range tss {
 		out[strconv.Itoa(i)] = &tss[i]
 	}
+	if !wantMetadata {
+		return out, nil, err
+	}
+	if c.relabeler == nil {
+		mds, mdErr := OtelMetricsToMetadata(md, settings)
+		return out, mds, multierr.Append(err, mdErr)
+	}
+	metadata := make(map[string]*prompb.MetricMetadata)
+	for _, family := range c.outputMetadata {
+		for series := range family.series {
+			if series.collided {
+				continue
+			}
+			entry := family.entry
+			name := entry.MetricFamilyName
+			existing, ok := metadata[name]
+			if !ok {
+				metadata[name] = entry
+			} else if existing != nil && (existing.Type != entry.Type || existing.Unit != entry.Unit || existing.Help != entry.Help) {
+				metadata[name] = nil
+			}
+			break
+		}
+	}
+	mds := make([]*prompb.MetricMetadata, 0, len(metadata))
+	for _, entry := range metadata {
+		if entry != nil {
+			mds = append(mds, entry)
+		}
+	}
+	sort.Slice(mds, func(i, j int) bool { return mds[i].MetricFamilyName < mds[j].MetricFamilyName })
+	return out, mds, err
+}
 
-	return out, errs
+type relabeledFamilyMetadata struct {
+	entry  *prompb.MetricMetadata
+	series map[*relabeledSeries]struct{}
 }
 
 // prometheusConverter converts from OTel write format to Prometheus write format.
 type prometheusConverter struct {
+	relabeler      *seriesRelabeler
+	relabeled      map[*prompb.TimeSeries]*relabeledSeries
+	family         string
+	familySeries   map[string]map[*relabeledSeries]struct{}
+	outputMetadata []relabeledFamilyMetadata
+
 	unique    map[uint64]*prompb.TimeSeries
 	conflicts map[uint64][]*prompb.TimeSeries
 
@@ -80,6 +137,7 @@ func newPrometheusConverter(settings Settings) *prometheusConverter {
 	withSuffixes, utf8Allowed := getTranslationConfiguration(settings)
 
 	return &prometheusConverter{
+		relabeler:   newSeriesRelabeler(settings),
 		unique:      map[uint64]*prompb.TimeSeries{},
 		conflicts:   map[uint64][]*prompb.TimeSeries{},
 		metricNamer: otlptranslator.MetricNamer{WithMetricSuffixes: withSuffixes, Namespace: settings.Namespace, UTF8Allowed: utf8Allowed},
@@ -124,6 +182,10 @@ func (c *prometheusConverter) fromMetrics(md pmetric.Metrics, settings Settings)
 				}
 
 				mostRecentTimestamp = max(mostRecentTimestamp, mostRecentTimestampInMetric(metric))
+				if c.familySeries != nil {
+					c.family = promName
+					clear(c.familySeries)
+				}
 
 				// handle individual metrics based on type
 				//exhaustive:enforce
@@ -177,8 +239,18 @@ func (c *prometheusConverter) fromMetrics(md pmetric.Metrics, settings Settings)
 				default:
 					errs = multierr.Append(errs, errors.New("unsupported metric type"))
 				}
+				for family, series := range c.familySeries {
+					c.outputMetadata = append(c.outputMetadata, relabeledFamilyMetadata{
+						entry: &prompb.MetricMetadata{
+							MetricFamilyName: family, Type: otelMetricTypeToPromMetricType(metric),
+							Help: metric.Description(), Unit: c.unitNamer.Build(metric.Unit()),
+						},
+						series: series,
+					})
+				}
 			}
 		}
+		c.family = ""
 		if !settings.DisableTargetInfo && mostRecentTimestamp != 0 {
 			if resourceMetricsSlice.Len() == 1 {
 				errs = multierr.Append(errs, c.addResourceTargetInfo(resource, settings, mostRecentTimestamp))
@@ -204,12 +276,17 @@ func (c *prometheusConverter) timeSeries() []prompb.TimeSeries {
 		conflicts += len(ts)
 	}
 	allTS := make([]prompb.TimeSeries, 0, len(c.unique)+conflicts)
+	add := func(ts *prompb.TimeSeries) {
+		if series := c.relabeled[ts]; series == nil || !series.collided {
+			allTS = append(allTS, *ts)
+		}
+	}
 	for _, ts := range c.unique {
-		allTS = append(allTS, *ts)
+		add(ts)
 	}
 	for _, cTS := range c.conflicts {
 		for _, ts := range cTS {
-			allTS = append(allTS, *ts)
+			add(ts)
 		}
 	}
 
@@ -243,8 +320,10 @@ func (*prometheusConverter) addExemplars(dataPoint pmetric.HistogramDataPoint, b
 	sort.Sort(byBucketBoundsData(bucketBounds))
 	for _, exemplar := range exemplars {
 		for _, bound := range bucketBounds {
-			if len(bound.ts.Samples) > 0 && exemplar.Value <= bound.bound {
-				bound.ts.Exemplars = append(bound.ts.Exemplars, exemplar)
+			if exemplar.Value <= bound.bound {
+				if bound.ts != nil && len(bound.ts.Samples) > 0 {
+					bound.ts.Exemplars = append(bound.ts.Exemplars, exemplar)
+				}
 				break
 			}
 		}
@@ -262,6 +341,8 @@ func (c *prometheusConverter) addSample(sample *prompb.Sample, lbls []prompb.Lab
 	}
 
 	ts, _ := c.getOrCreateTimeSeries(lbls)
-	ts.Samples = append(ts.Samples, *sample)
+	if ts != nil {
+		ts.Samples = append(ts.Samples, *sample)
+	}
 	return ts
 }

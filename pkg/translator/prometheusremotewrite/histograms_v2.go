@@ -70,7 +70,10 @@ func (c *prometheusConverterV2) addExponentialHistogramDataPoints(dataPoints pme
 			continue
 		}
 
-		ts := c.getOrCreateTimeSeries(lbls, metadata)
+		ts := c.getOrCreateTimeSeries(lbls, metadata, true)
+		if ts == nil {
+			continue
+		}
 		ts.Histograms = append(ts.Histograms, histogram)
 
 		exemplars := getPromExemplarsV2[pmetric.ExponentialHistogramDataPoint](pt, symbolize)
