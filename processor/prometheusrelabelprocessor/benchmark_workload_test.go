@@ -86,4 +86,3 @@ func benchmarkRules(policy string) []map[string]any {
 	}
 	return nil
 }
-
