@@ -1,0 +1,36 @@
+name: OTTL relabel benchmark
+
+on:
+  push:
+    branches: [prometheus-relabel-ottl]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: processor/prometheusrelabelprocessor
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: processor/prometheusrelabelprocessor/go.mod
+          cache: false
+      - name: Test
+        env:
+          GOWORK: off
+        run: go test ./...
+      - name: Benchmark
+        env:
+          GOWORK: off
+        run: |
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          go test -cpu 2 -run '^$' -bench '^BenchmarkRelabel$' -benchmem -benchtime=200ms -count=5 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
